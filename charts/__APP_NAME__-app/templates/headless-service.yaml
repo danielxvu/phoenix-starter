@@ -1,0 +1,14 @@
+{{- if .Values.clustering.enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "app.name" . }}-headless
+  labels: { app: {{ include "app.name" . }} }
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector: { app: {{ include "app.name" . }} }
+  ports:
+    - { name: epmd, port: 4369, protocol: TCP }
+    - { name: erldist, port: 4370, protocol: TCP }
+{{- end }}

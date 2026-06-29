@@ -1,0 +1,6 @@
+_build
+deps
+.git
+test
+.elixir_ls
+*.md

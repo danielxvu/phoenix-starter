@@ -1,0 +1,116 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "app.name" . }}
+  labels:
+    app: {{ include "app.name" . }}
+spec:
+  {{- if not .Values.app.autoscaling.enabled }}
+  replicas: {{ .Values.app.replicas }}
+  {{- end }}
+  selector:
+    matchLabels: { app: {{ include "app.name" . }} }
+  template:
+    metadata:
+      labels: { app: {{ include "app.name" . }} }
+    spec:
+      terminationGracePeriodSeconds: {{ .Values.app.terminationGracePeriodSeconds | default 45 }}
+      initContainers:
+        - name: migrate
+          image: {{ include "app.imageRef" . }}
+          command: ["bin/elixir_service_template", "eval", "ElixirServiceTemplate.Release.migrate()"]
+          env:
+            {{- if .Values.secretKeyBase }}
+            - name: SECRET_KEY_BASE
+              value: {{ .Values.secretKeyBase | quote }}
+            {{- end }}
+            {{- if .Values.database.url }}
+            - name: DATABASE_URL
+              value: {{ .Values.database.url | quote }}
+            {{- end }}
+          {{- if .Values.existingSecret }}
+          envFrom:
+            - secretRef:
+                name: {{ .Values.existingSecret }}
+          {{- end }}
+      containers:
+        - name: {{ include "app.name" . }}
+          image: {{ include "app.imageRef" . }}
+          ports:
+            - containerPort: {{ .Values.app.port }}
+          env:
+            - name: PORT
+              value: "{{ .Values.app.port }}"
+            - name: PHX_SERVER
+              value: "true"
+            - name: PHX_HOST
+              value: {{ .Values.app.phxHost | default (printf "%s.%s" .Values.ingress.host .Values.ingress.base) | quote }}
+            {{- /* Guard: only pin +S when a CPU limit is set — without one, resourceFieldRef falls back to node-allocatable CPU (32+ cores on large nodes). */}}
+            {{- if and .Values.beam.tuneSchedulers (dig "limits" "cpu" "" .Values.app.resources) }}
+            # Tie BEAM scheduler count to the container's CPU limit (cgroup quota),
+            # NOT the host core count. OTP scheduler auto-detection reads host cores and
+            # over-provisions against the cgroup, causing throttle-induced latency spikes.
+            # +SDio 4 caps dirty-IO schedulers (default 10 is quota-unaware).
+            # +K true enables kernel poll (epoll) for efficient I/O.
+            # +sbwt none stops idle schedulers busy-waiting; also makes CPU-based HPA
+            # metrics accurate (no phantom utilisation from idle busy-wait).
+            - name: BEAM_SCHEDULERS
+              valueFrom:
+                resourceFieldRef:
+                  resource: limits.cpu
+                  divisor: "1"          # whole cores, rounded up (1500m -> 2)
+            - name: ERL_FLAGS
+              value: "+S $(BEAM_SCHEDULERS):$(BEAM_SCHEDULERS) +SDio 4 +sbwt none +sbwtdcpu none +sbwtdio none +K true{{ with .Values.beam.extraErlFlags }} {{ . }}{{ end }}{{ if .Values.beam.memoryOptimized }} +MBas aobf +MHas aobf +MBacul 0 +MHacul 0{{ end }}"
+            {{- end }}
+            {{- if .Values.clustering.enabled }}
+            - name: POD_IP
+              valueFrom: { fieldRef: { fieldPath: status.podIP } }
+            - name: DNS_CLUSTER_QUERY
+              value: "{{ include "app.name" . }}-headless.{{ .Release.Namespace }}.svc.cluster.local"
+            - name: RELEASE_COOKIE
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "clustering.cookieSecretName is required when clustering.enabled" .Values.clustering.cookieSecretName }}
+                  key: cookie
+            {{- end }}
+            {{- if .Values.secretKeyBase }}
+            - name: SECRET_KEY_BASE
+              value: {{ .Values.secretKeyBase | quote }}
+            {{- end }}
+            {{- if .Values.database.url }}
+            - name: DATABASE_URL
+              value: {{ .Values.database.url | quote }}
+            {{- end }}
+          {{- if .Values.existingSecret }}
+          envFrom:
+            - secretRef:
+                name: {{ .Values.existingSecret }}
+          {{- end }}
+          startupProbe:
+            httpGet: { path: /healthz, port: {{ .Values.app.port }} }
+            failureThreshold: 30
+            periodSeconds: 3          # up to ~90s for boot + migrations
+          livenessProbe:
+            httpGet: { path: /healthz, port: {{ .Values.app.port }} }
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            failureThreshold: 3
+          readinessProbe:
+            httpGet: { path: /healthz/ready, port: {{ .Values.app.port }} }
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            failureThreshold: 2
+          resources: {{ toYaml .Values.app.resources | nindent 12 }}
+          lifecycle:
+            preStop:
+              exec:
+                command: ["sh", "-c", "sleep {{ .Values.app.preStopSleepSeconds | default 10 }}"]
+      {{- if .Values.topologySpread.enabled }}
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app: {{ include "app.name" . }}
+      {{- end }}

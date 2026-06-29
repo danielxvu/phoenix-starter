@@ -1,0 +1,59 @@
+# ── Replica & resource knobs (watch cost — see README) ───────────────────────
+app:
+  image: __AR_HOST__/__AR_PATH__/__APP_NAME__-app
+  tag: ""
+  port: 4647
+  phxHost: ""   # Phoenix PHX_HOST; defaults to <ingress.host>.<ingress.base>
+  replicas: 2
+  terminationGracePeriodSeconds: 45   # Kubernetes drain window; must exceed preStopSleepSeconds + connection drain
+  preStopSleepSeconds: 10             # Sleep before BEAM stop so the LB deregisters the pod first
+  autoscaling:
+    enabled: true
+    minReplicas: 2
+    maxReplicas: 4
+    targetCPUUtilizationPercentage: 70
+    targetMemoryUtilizationPercentage: 80   # HPA memory metric; unset (0) to disable
+  resources:
+    # For Guaranteed QoS (recommended): set requests == limits so the kernel
+    # cgroup quota is stable and +S ties to a fixed number of cores.
+    requests: { cpu: 250m, memory: 256Mi }
+    limits: { cpu: 1000m, memory: 512Mi }
+# BEAM VM tuning (large scale). See README "Tuning the BEAM for scale".
+beam:
+  # +S scheduler pinning engages ONLY when app.resources.limits.cpu is set (pins +S to
+  # that cgroup quota). If you remove the CPU limit the pinning is skipped and the BEAM
+  # falls back to host-core detection. Recommend keeping a CPU limit set (ideally
+  # Guaranteed QoS: requests == limits).
+  tuneSchedulers: true   # +S tied to limits.cpu (cgroup quota) + busy-wait off
+  # Extra ERL_FLAGS appended after the scheduler/busy-wait flags.
+  # Examples:
+  #   "+swt very_low"            — faster idle-scheduler wakeup; lower tail latency
+  #   "+P 2000000 +Q 1000000"   — raise process/port limits for very high connection counts
+  # WARNING: do NOT set +sbt (scheduler binding) in containers — there is no stable
+  # CPU topology under CFS throttling and it will hurt performance.
+  extraErlFlags: ""
+  # Releases memory carriers back to the OS sooner (aobf allocator + carrier utilisation 0).
+  # Reduces RSS at the cost of slightly more frequent mmap calls. Test per workload.
+  memoryOptimized: false
+topologySpread:
+  enabled: true
+podDisruptionBudget:
+  enabled: false         # enable in prod overlays during node drains
+  maxUnavailable: "25%"
+ingress:
+  enabled: true
+  base: example.com
+  host: __APP_NAME__
+database:
+  url: ""   # provide via secret per env — do NOT commit a real value
+secretKeyBase: ""   # provide via secret per env — do NOT commit a real value
+existingSecret: ""  # name of a pre-created K8s Secret holding SECRET_KEY_BASE
+                    # and DATABASE_URL; the recommended production path
+# Erlang distribution / Phoenix.PubSub clustering across HPA-scaled pods.
+# Requires a headless Service + RELEASE_COOKIE Secret (see SETUP.md).
+# Create the secret out-of-band:
+#   kubectl create secret generic <name> --from-literal=cookie=$(openssl rand -hex 32)
+# WARNING: the cookie is a shared RCE-capable credential — treat it as namespace-trusted only.
+clustering:
+  enabled: false
+  cookieSecretName: ""   # required when enabled; name of the Secret with key "cookie"

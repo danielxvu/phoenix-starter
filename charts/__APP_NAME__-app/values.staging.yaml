@@ -1,0 +1,2 @@
+app:
+  autoscaling: { minReplicas: 2, maxReplicas: 4 }
